@@ -1,11 +1,3 @@
-/**
- * Chart de Relação: the chart window (everybody).
- * The party sits in the centre; each house is a coloured slice of the circle; NPCs sit in the slice
- * of their house. Players see known NPCs (name, portrait, line to the party), unknown ones as a
- * shadow with ???, and never the hidden ones. Anyone can write notes. The GM edits everything.
- *
- * The HTML is built here (no templates). Pan and zoom live in `this.view` and survive re-renders.
- */
 import {
   KINDS, MODULE_ID, MODULE_TITLE, NEUTRAL_ID, PARTY_ID, REP_MAX, REP_MIN, REP_TIERS, STATES, STATE_KEYS, clamp, escapeHTML, fold,
   imageAlternatives, initials, multiline, repTier, signed
@@ -15,8 +7,7 @@ import {
   NODE_R, R_PARTY, R_SECTOR_IN, R_SECTOR_OUT, WORLD, computeLayout, labelWidth, linkGeometry, sectorAt, spokePath, wedgePath
 } from "./layout.mjs";
 import {
-  changeRep, defaultState, docSync, getState, mutate, nextOrder, normalizeMember, normalizeNpc, partyMembers, requestNote, saveState,
-  setting
+  changeRep, defaultState, docSync, getState, mutate, nextOrder, normalizeMember, normalizeNpc, partyMembers, requestNote, setting
 } from "./store.mjs";
 import {
   docImage, droppedDocument, openHousesEditor, openLinkEditor, openNoteEditor, openNpcEditor, openPartyEditor, openTokensDialog
@@ -31,16 +22,26 @@ const TOP = 64;
 const BOTTOM = 50;
 const FLASH_MS = 4200;
 
-/** original image path -> the path that loaded (or null when none did) */
 const imageMemo = new Map();
-/** ids known the last time the data changed on this client */
 let lastKnown = null;
-/** house id -> reputation, the last time the data changed on this client (houses with it shown) */
 let lastRep = null;
 
 const SILHOUETTE = `<svg viewBox="0 0 100 100" aria-hidden="true"><path fill="currentColor" d="M50 16c11.5 0 19 9.2 19 21.5S61.5 61 50 61 31 49.8 31 37.5 38.5 16 50 16Zm-33 84c0-21 14.5-35 33-35s33 14 33 35Z"/></svg>`;
 
 const fmtTime = t => new Date(t).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+
+const ARROWS = {
+  both: ["cr-ic cr-ic-arrow-left-right", "nos dois sentidos"],
+  out: ["cr-ic cr-ic-arrow-right", "seta para o outro"],
+  in: ["cr-ic cr-ic-arrow-left", "seta para este"],
+  none: ["cr-ic cr-ic-minus", "sem direção"]
+};
+const arrowHTML = key => `<i class="${ARROWS[key][0]}" role="img" aria-label="${ARROWS[key][1]}"></i>`;
+
+const focusSelector = el => {
+  const attrs = [...el.attributes].filter(a => a.name.startsWith("data-") && !["data-tooltip", "data-search", "data-tooltip-direction"].includes(a.name));
+  return attrs.length ? el.tagName.toLowerCase() + attrs.map(a => `[${a.name}="${CSS.escape(a.value)}"]`).join("") : null;
+};
 
 export class ChartApp extends ApplicationV2 {
   constructor(options = {}) {
@@ -61,12 +62,16 @@ export class ChartApp extends ApplicationV2 {
     this.view = { x: 0, y: 0, s: 0.55, fitted: false };
     this.pendingFocus = options.focus ?? null;
     this.geo = { pos: new Map(), links: [] };
+    this.pressed = false;
+    this.moving = false;
+    this.stale = false;
+    this.sending = new Set();
   }
 
   static DEFAULT_OPTIONS = {
     id: APP_ID,
     classes: ["chart-relacao"],
-    window: { title: MODULE_TITLE, icon: "fa-solid fa-diagram-project", resizable: true },
+    window: { title: MODULE_TITLE, icon: "cr-ic cr-ic-network", resizable: true },
     position: { width: 1280, height: 820 },
     actions: guardActions({
       select: ChartApp.#onSelect,
@@ -103,10 +108,6 @@ export class ChartApp extends ApplicationV2 {
     })
   };
 
-  /* -------------------------------------------- */
-  /*  Opening and refreshing                      */
-  /* -------------------------------------------- */
-
   static get instance() {
     return foundry.applications.instances.get(APP_ID) ?? null;
   }
@@ -127,12 +128,6 @@ export class ChartApp extends ApplicationV2 {
     return app;
   }
 
-  static refresh() {
-    const app = ChartApp.instance;
-    if ( app?.rendered ) app.render();
-  }
-
-  /** The stored chart changed (every client): notice reveals and reputation changes, then redraw. */
   static onDataChanged() {
     const state = getState();
     const known = new Map(state.npcs.filter(n => n.state === "known").map(n => [n.id, n.name]));
@@ -144,7 +139,7 @@ export class ChartApp extends ApplicationV2 {
       const names = fresh.map(id => known.get(id));
       if ( !game.user.isGM && setting("avisar", true) ) {
         const list = names.length > 3 ? `${names.slice(0, 3).join(", ")} e mais ${names.length - 3}` : names.join(", ");
-        ui.notifications.info(`${state.title}: ${names.length > 1 ? "novos contatos" : "novo contato"} — ${list}.`);
+        ui.notifications.info(`${state.title}: ${names.length > 1 ? "novos contatos" : "novo contato"}: ${list}.`);
       }
       if ( app ) {
         const now = Date.now();
@@ -152,7 +147,19 @@ export class ChartApp extends ApplicationV2 {
         app.ui.banner = { t: now, names };
       }
     }
-    if ( app?.rendered ) app.render();
+    app?.#renderWhenFree();
+  }
+
+  #renderWhenFree() {
+    if ( !this.rendered ) return;
+    if ( this.pressed || this.moving ) this.stale = true;
+    else this.render();
+  }
+
+  #release() {
+    if ( !this.stale || this.pressed || this.moving ) return;
+    this.stale = false;
+    this.#renderWhenFree();
   }
 
   static rememberKnown() {
@@ -161,7 +168,6 @@ export class ChartApp extends ApplicationV2 {
     lastRep = new Map(state.houses.filter(h => h.repOn).map(h => [h.id, h.rep]));
   }
 
-  /** Tell the players when the GM moves a reputation, and light the bar of that house. */
   static #noticeReputation(state, app) {
     const changes = [];
     for ( const h of state.houses ) {
@@ -196,10 +202,6 @@ export class ChartApp extends ApplicationV2 {
     return !game.user.isGM || this.ui.playerView;
   }
 
-  /* -------------------------------------------- */
-  /*  Data for drawing                            */
-  /* -------------------------------------------- */
-
   async _prepareContext(options) {
     const context = await super._prepareContext(options);
     const state = getState();
@@ -233,10 +235,6 @@ export class ChartApp extends ApplicationV2 {
     return context;
   }
 
-  /* -------------------------------------------- */
-  /*  HTML                                        */
-  /* -------------------------------------------- */
-
   async _renderHTML(ctx) {
     this.geo = { pos: new Map(ctx.layout.pos), links: [] };
     const now = Date.now();
@@ -264,7 +262,7 @@ export class ChartApp extends ApplicationV2 {
   ${this.#topBar(ctx)}
   ${ctx.gm ? this.#gmBar(ctx) : ""}
   ${this.#legend(ctx)}
-  ${this.ui.panel ? `<aside class="cr-panel"><button type="button" class="cr-panel-close" data-action="togglePanel" data-tooltip="Fechar painel"><i class="fa-solid fa-xmark"></i></button><div class="cr-panel-body">${this.#panel(ctx)}</div></aside>` : ""}
+  ${this.ui.panel ? `<aside class="cr-panel"><button type="button" class="cr-panel-close" data-action="togglePanel" data-tooltip="Fechar painel"><i class="cr-ic cr-ic-x"></i></button><div class="cr-panel-body">${this.#panel(ctx)}</div></aside>` : ""}
   ${this.#linkBanner(ctx)}
   ${this.#revealBanner()}
   ${this.#repToast()}
@@ -272,7 +270,6 @@ export class ChartApp extends ApplicationV2 {
   }
 
   _replaceHTML(result, content) {
-    /* keep the panel scroll, the focused field and its caret across redraws */
     const body = content.querySelector(".cr-panel-body");
     const scroll = body?.scrollTop ?? 0;
     const active = content.contains(document.activeElement) ? document.activeElement : null;
@@ -280,7 +277,12 @@ export class ChartApp extends ApplicationV2 {
       : active?.classList.contains("cr-rep-reason") ? `rep:${active.dataset.house}`
         : active?.classList.contains("cr-search") ? "search" : null;
     const caret = focusKey ? [active.selectionStart, active.selectionEnd] : null;
+    const focusBack = !focusKey && active ? focusSelector(active) : null;
     content.innerHTML = result;
+    for ( const b of content.querySelectorAll("button[data-tooltip]:not([aria-label])") ) {
+      if ( !b.textContent.trim() ) b.setAttribute("aria-label", b.dataset.tooltip);
+    }
+    if ( focusBack ) content.querySelector(focusBack)?.focus({ preventScroll: true });
     const nextBody = content.querySelector(".cr-panel-body");
     if ( nextBody ) nextBody.scrollTop = scroll;
     if ( focusKey ) {
@@ -292,13 +294,11 @@ export class ChartApp extends ApplicationV2 {
         try {
           el.setSelectionRange(caret[0], caret[1]);
         } catch {
-          /* not a text field */
         }
       }
     }
   }
 
-  /** The selected NPC and everything linked to it (to dim the rest). */
   #related(ctx) {
     const sel = this.ui.selected;
     if ( !ctx.byId.has(sel) ) return null;
@@ -377,7 +377,7 @@ ${wedges.join("")}
     return ctx.layout.sectors.map(s => {
       const t = ctx.layout.titles.get(s.house.id);
       const sel = this.ui.selected === `house:${s.house.id}` ? " is-selected" : "";
-      return `<div class="cr-house-title${sel}" data-house="${s.house.id}" style="left:${t.x}px;top:${t.y}px;--house:${s.house.color}">
+      return `<div class="cr-house-title${sel}" data-house="${s.house.id}" role="button" tabindex="0" style="left:${t.x}px;top:${t.y}px;--house:${s.house.color}">
   <div class="cr-house-mark">${emblemSVG(s.house.emblem)}</div>
   <div class="cr-house-name">${escapeHTML(s.house.name)}</div>
   ${s.house.tagline ? `<div class="cr-house-tag">${escapeHTML(s.house.tagline)}</div>` : ""}
@@ -386,14 +386,10 @@ ${wedges.join("")}
     }).join("");
   }
 
-  /* ---------------- reputation ---------------- */
-
-  /** Is a pip lit for this value? Pips go from the middle outwards, one per point. */
   static #lit(i, value) {
     return (i > 0 && value >= i) || (i < 0 && value <= i);
   }
 
-  /** The pips from −10 to +10. Pips won or lost in the last change animate in order. */
   #repMeter(h, size = "m") {
     const f = this.ui.repFlash.get(h.id);
     const pips = [];
@@ -409,7 +405,6 @@ ${wedges.join("")}
         const was = ChartApp.#lit(i, f.from);
         if ( on !== was ) {
           cls += on ? " is-gain" : " is-loss";
-          /* gains light up from the old value outwards, losses go out from the old value inwards */
           const k = on ? Math.abs(i) - Math.abs(f.from > 0 === i > 0 ? f.from : 0) - 1 : Math.abs(f.from) - Math.abs(i);
           step = ` style="--s:${Math.max(0, k) * 90}ms"`;
         }
@@ -421,7 +416,6 @@ ${wedges.join("")}
     return `<div class="cr-meter cr-meter-${size}${flash}" style="--tier:${repTier(h.rep).color}${delay}">${pips.join("")}</div>`;
   }
 
-  /** Tier, value and pips (house titles and panels). */
   #repBlock(h, size = "m") {
     const t = repTier(h.rep);
     const f = this.ui.repFlash.get(h.id);
@@ -445,22 +439,21 @@ ${wedges.join("")}
       const up = c.to > c.from;
       return `<div class="cr-reptoast-row" style="--house:${c.color};--tier:${t.color}">
   <span class="cr-chip-ico">${emblemSVG(c.emblem)}</span><span class="cr-reptoast-name">${escapeHTML(c.name)}</span>
-  <b class="${up ? "is-up" : "is-down"}"><i class="fa-solid fa-caret-${up ? "up" : "down"}"></i> ${signed(c.to - c.from)}</b>
+  <b class="${up ? "is-up" : "is-down"}"><i class="cr-ic cr-ic-chevron-${up ? "up" : "down"}"></i> ${signed(c.to - c.from)}</b>
   <span class="cr-reptoast-tier"><i class="${t.icon}"></i> ${t.label}</span>
 </div>${c.motivo ? `<div class="cr-reptoast-why">${escapeHTML(c.motivo)}</div>` : ""}`;
     }).join("");
     return `<div class="cr-reptoast${this.ui.banner ? " is-low" : ""}" style="animation-delay:${-elapsed}ms"><span class="cr-reptoast-head">Reputação</span>${rows}</div>`;
   }
 
-  /** The GM's buttons for one house: − and + (Shift: 5 points). */
   #repButtons(h, withReason = false) {
     const input = withReason
       ? `<input type="text" class="cr-rep-reason" data-house="${h.id}" maxlength="200" placeholder="Motivo (opcional, os jogadores veem)" value="${escapeHTML(this.ui.drafts[`rep:${h.id}`] ?? "")}">`
       : "";
     return `<span class="cr-rep-ctrl${withReason ? " is-wide" : ""}">
-  <button type="button" class="cr-mini cr-rep-btn" data-action="repChange" data-house="${h.id}" data-delta="-1" data-tooltip="Descer 1 (Shift: 5)" aria-label="Descer"${h.rep <= REP_MIN ? " disabled" : ""}><i class="fa-solid fa-minus"></i></button>
+  <button type="button" class="cr-mini cr-rep-btn" data-action="repChange" data-house="${h.id}" data-delta="-1" data-tooltip="Descer 1 (Shift: 5)" aria-label="Descer"${h.rep <= REP_MIN ? " disabled" : ""}><i class="cr-ic cr-ic-minus"></i></button>
   ${input}
-  <button type="button" class="cr-mini cr-rep-btn" data-action="repChange" data-house="${h.id}" data-delta="1" data-tooltip="Subir 1 (Shift: 5)" aria-label="Subir"${h.rep >= REP_MAX ? " disabled" : ""}><i class="fa-solid fa-plus"></i></button>
+  <button type="button" class="cr-mini cr-rep-btn" data-action="repChange" data-house="${h.id}" data-delta="1" data-tooltip="Subir 1 (Shift: 5)" aria-label="Subir"${h.rep >= REP_MAX ? " disabled" : ""}><i class="cr-ic cr-ic-plus"></i></button>
 </span>`;
   }
 
@@ -468,9 +461,9 @@ ${wedges.join("")}
     const gmView = ctx.gm && !ctx.asPlayer;
     if ( !h.repOn && !gmView ) return "";
     if ( !h.repOn ) {
-      return `<section class="cr-sec cr-rep-sec is-off"><h3><i class="fa-solid fa-scale-balanced"></i> Reputação do grupo</h3>
+      return `<section class="cr-sec cr-rep-sec is-off"><h3><i class="cr-ic cr-ic-scale"></i> Reputação do grupo</h3>
   <p class="cr-empty">Escondida dos jogadores.</p>
-  <button type="button" class="cr-btn" data-action="repToggle" data-house="${h.id}"><i class="fa-solid fa-eye"></i> Mostrar aos jogadores</button>
+  <button type="button" class="cr-btn" data-action="repToggle" data-house="${h.id}"><i class="cr-ic cr-ic-eye"></i> Mostrar aos jogadores</button>
 </section>`;
     }
     const t = repTier(h.rep);
@@ -478,9 +471,9 @@ ${wedges.join("")}
     const shown = log.slice(0, 8).map(e => {
       const et = repTier(e.v);
       return `<li style="--tier:${et.color}">
-  <b class="${e.d > 0 ? "is-up" : "is-down"}"><i class="fa-solid fa-caret-${e.d > 0 ? "up" : "down"}"></i>${signed(e.d)}</b>
-  <span>${e.motivo ? escapeHTML(e.motivo) : `<i class="cr-muted">${e.d > 0 ? "Subiu" : "Caiu"}</i>`}<small>${et.label} (${signed(e.v)}) · ${fmtTime(e.t)}</small></span>
-  ${gmView ? `<button type="button" class="cr-mini" data-action="delRepLog" data-house="${h.id}" data-entry="${e.id}" data-tooltip="Apagar do histórico (o valor fica)"><i class="fa-solid fa-trash"></i></button>` : ""}
+  <b class="${e.d > 0 ? "is-up" : "is-down"}"><i class="cr-ic cr-ic-chevron-${e.d > 0 ? "up" : "down"}"></i>${signed(e.d)}</b>
+  <span>${e.motivo ? escapeHTML(e.motivo) : `<i class="cr-muted">${e.d > 0 ? "Subiu" : "Caiu"}</i>`}<small>${et.label} (${signed(e.v)}), ${fmtTime(e.t)}</small></span>
+  ${gmView ? `<button type="button" class="cr-mini" data-action="delRepLog" data-house="${h.id}" data-entry="${e.id}" data-tooltip="Apagar do histórico (o valor fica)"><i class="cr-ic cr-ic-trash"></i></button>` : ""}
 </li>`;
     }).join("");
     const history = log.length
@@ -488,8 +481,8 @@ ${wedges.join("")}
       : "";
     const ladder = REP_TIERS.map(x => `<span class="${x === t ? "is-on" : ""}" style="--tier:${x.color}" data-tooltip="${escapeHTML(`${x.label} (${x.min === x.max ? signed(x.min) : `${signed(x.min)} a ${signed(x.max)}`}): ${x.hint}`)}"><i class="${x.icon}"></i></span>`).join("");
     return `<section class="cr-sec cr-rep-sec" style="--tier:${t.color}">
-  <h3><i class="fa-solid fa-scale-balanced"></i> Reputação do grupo
-    ${gmView ? `<button type="button" class="cr-mini cr-h3-tool" data-action="repToggle" data-house="${h.id}" data-tooltip="Esconder dos jogadores"><i class="fa-solid fa-eye-slash"></i></button>` : ""}</h3>
+  <h3><i class="cr-ic cr-ic-scale"></i> Reputação do grupo
+    ${gmView ? `<button type="button" class="cr-mini cr-h3-tool" data-action="repToggle" data-house="${h.id}" data-tooltip="Esconder dos jogadores"><i class="cr-ic cr-ic-eye-off"></i></button>` : ""}</h3>
   ${this.#repBlock(h, "m")}
   <div class="cr-ladder">${ladder}</div>
   <p class="cr-rep-hint">${escapeHTML(t.hint)}</p>
@@ -506,13 +499,13 @@ ${wedges.join("")}
       const t = repTier(h.rep);
       return `<li style="--house:${h.color};--tier:${t.color}">
   <span class="cr-chip-ico">${emblemSVG(h.emblem)}</span>
-  <span class="cr-click cr-rep-name" data-action="select" data-id="house:${h.id}">${escapeHTML(h.name)}<small><i class="${t.icon}"></i> ${t.label}</small></span>
+  <span class="cr-click cr-rep-name" role="button" tabindex="0" data-action="select" data-id="house:${h.id}">${escapeHTML(h.name)}<small><i class="${t.icon}"></i> ${t.label}</small></span>
   ${this.#repMeter(h, "s")}
   <b class="cr-rep-val">${signed(h.rep)}</b>
   ${gmView ? this.#repButtons(h) : ""}
 </li>`;
     }).join("");
-    return `<section class="cr-sec"><h3><i class="fa-solid fa-scale-balanced"></i> Reputação com as casas</h3><ul class="cr-rep-rows">${rows}</ul>
+    return `<section class="cr-sec"><h3><i class="cr-ic cr-ic-scale"></i> Reputação com as casas</h3><ul class="cr-rep-rows">${rows}</ul>
 ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve no painel da casa.</p>' : ""}</section>`;
   }
 
@@ -536,7 +529,7 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
       const dim = related && !related.links.has(g.key) ? " is-dim" : "";
       const sel = this.ui.selected === `link:${g.key}` ? " is-selected" : "";
       out.push(`<div class="cr-badge${hidden ? " is-hidden" : ""}${dim}${sel}" data-link="${g.key}" style="left:${g.x.toFixed(1)}px;top:${g.y.toFixed(1)}px;--k:${k.color}">
-  <span class="cr-badge-ico"><i class="${k.icon}"></i>${hidden ? '<i class="fa-solid fa-eye-slash cr-badge-hid"></i>' : ""}</span>
+  <span class="cr-badge-ico"><i class="${k.icon}"></i>${hidden ? '<i class="cr-ic cr-ic-eye-off cr-badge-hid"></i>' : ""}</span>
   <span class="cr-badge-label">${escapeHTML(label || k.label)}</span>
 </div>`);
     }
@@ -574,8 +567,8 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
     const name = shadow ? "???" : n.name;
     const stateMark = !ctx.asPlayer && n.state !== "known"
       ? `<span class="cr-state-mark" data-tooltip="${STATES[n.state].label}"><i class="${STATES[n.state].icon}"></i></span>` : "";
-    const notes = n.notes.length ? `<span class="cr-note-count" data-tooltip="Anotações do grupo"><i class="fa-solid fa-feather"></i>${n.notes.length}</span>` : "";
-    return `<div class="${cls}" data-node="${n.id}" style="left:${p.x}px;top:${p.y}px;--house:${house?.color ?? "#888"}${flashDelay}" data-search="${escapeHTML(fold(name))}">
+    const notes = n.notes.length ? `<span class="cr-note-count" data-tooltip="Anotações do grupo"><i class="cr-ic cr-ic-feather"></i>${n.notes.length}</span>` : "";
+    return `<div class="${cls}" data-node="${n.id}" role="button" tabindex="0" aria-label="${escapeHTML(shadow ? "Contato desconhecido" : name)}" style="left:${p.x}px;top:${p.y}px;--house:${house?.color ?? "#888"}${flashDelay}" data-search="${escapeHTML(fold(name))}">
   <div class="cr-por">${this.#portrait(n, { shadow, generic: ctx.generic })}</div>
   <div class="cr-diamond"><span>${emblemSVG(house?.emblem)}</span></div>
   ${stateMark}${notes}
@@ -588,7 +581,7 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
     const count = members.length;
     let inner;
     if ( !count ) {
-      inner = `<div class="cr-party-empty"><i class="fa-solid fa-users"></i><span>${ctx.gm ? "Arraste atores para cá" : ""}</span></div>`;
+      inner = `<div class="cr-party-empty"><i class="cr-ic cr-ic-users"></i><span>${ctx.gm ? "Arraste atores para cá" : ""}</span></div>`;
     } else {
       const rr = count === 1 ? 0 : count <= 3 ? 64 : count <= 5 ? 80 : 94;
       const d = count === 1 ? 170 : Math.min(116, 2 * rr * Math.sin(Math.PI / count) * 0.93);
@@ -601,8 +594,8 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
       }).join("");
     }
     const sel = this.ui.selected === PARTY_ID ? " is-selected" : "";
-    const notes = ctx.state.party.notes.length ? `<span class="cr-note-count"><i class="fa-solid fa-feather"></i>${ctx.state.party.notes.length}</span>` : "";
-    return `<div class="cr-party${sel}" data-node="${PARTY_ID}">
+    const notes = ctx.state.party.notes.length ? `<span class="cr-note-count"><i class="cr-ic cr-ic-feather"></i>${ctx.state.party.notes.length}</span>` : "";
+    return `<div class="cr-party${sel}" data-node="${PARTY_ID}" role="button" tabindex="0" aria-label="${escapeHTML(ctx.state.party.name)}">
   <div class="cr-disc"><div class="cr-members">${inner}</div></div>
   ${notes}
   <div class="cr-label cr-party-label">${escapeHTML(ctx.state.party.name)}</div>
@@ -612,15 +605,15 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
   #topBar(ctx) {
     return `<header class="cr-top">
   <div class="cr-top-left">
-    <label class="cr-search-box"><i class="fa-solid fa-magnifying-glass"></i><input type="search" class="cr-search" placeholder="Procurar nome…" value="${escapeHTML(this.ui.q)}"></label>
+    <label class="cr-search-box"><i class="cr-ic cr-ic-search"></i><input type="search" class="cr-search" aria-label="Procurar nome" placeholder="Procurar nome…" value="${escapeHTML(this.ui.q)}"></label>
   </div>
   <h1 class="cr-title">${escapeHTML(ctx.state.title)}</h1>
   <div class="cr-top-right">
-    <button type="button" class="cr-ico" data-action="zoomOut" data-tooltip="Afastar"><i class="fa-solid fa-magnifying-glass-minus"></i></button>
-    <button type="button" class="cr-ico" data-action="zoomIn" data-tooltip="Aproximar"><i class="fa-solid fa-magnifying-glass-plus"></i></button>
-    <button type="button" class="cr-ico" data-action="fit" data-tooltip="Ver tudo (duplo clique no fundo)"><i class="fa-solid fa-expand"></i></button>
-    <button type="button" class="cr-ico${this.ui.panel ? " is-on" : ""}" data-action="togglePanel" data-tooltip="Painel de detalhes"><i class="fa-solid fa-table-columns"></i></button>
-    <button type="button" class="cr-ico" data-action="maximize" data-tooltip="Tela cheia / voltar"><i class="fa-solid fa-up-right-and-down-left-from-center"></i></button>
+    <button type="button" class="cr-ico" data-action="zoomOut" data-tooltip="Afastar"><i class="cr-ic cr-ic-zoom-out"></i></button>
+    <button type="button" class="cr-ico" data-action="zoomIn" data-tooltip="Aproximar"><i class="cr-ic cr-ic-zoom-in"></i></button>
+    <button type="button" class="cr-ico" data-action="fit" data-tooltip="Ver tudo (duplo clique no fundo)"><i class="cr-ic cr-ic-focus"></i></button>
+    <button type="button" class="cr-ico${this.ui.panel ? " is-on" : ""}" data-action="togglePanel" data-tooltip="Painel de detalhes"><i class="cr-ic cr-ic-panel-right"></i></button>
+    <button type="button" class="cr-ico" data-action="maximize" data-tooltip="Tela cheia / voltar"><i class="cr-ic cr-ic-maximize"></i></button>
   </div>
 </header>`;
   }
@@ -628,14 +621,14 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
   #gmBar(ctx) {
     const b = (action, icon, label, extra = "") => `<button type="button" class="cr-gm-btn${extra}" data-action="${action}" data-tooltip="${label}" data-tooltip-direction="RIGHT" aria-label="${label}"><i class="${icon}"></i></button>`;
     return `<nav class="cr-gmbar">
-  ${b("newNpc", "fa-solid fa-user-plus", "Novo NPC")}
-  ${b("addTokens", "fa-solid fa-chess-pawn", "Tokens selecionados")}
-  ${b("editHouses", "fa-solid fa-chess-rook", "Casas")}
-  ${b("editParty", "fa-solid fa-users", "Grupo e título")}
-  ${b("relayout", "fa-solid fa-wand-magic-sparkles", "Reorganizar")}
-  ${b("playerView", this.ui.playerView ? "fa-solid fa-eye" : "fa-regular fa-eye", "Ver como jogador", this.ui.playerView ? " is-on" : "")}
-  ${b("showAll", "fa-solid fa-tower-broadcast", "Mostrar a todos")}
-  ${b("reset", "fa-solid fa-rotate-left", "Restaurar padrão")}
+  ${b("newNpc", "cr-ic cr-ic-user-plus", "Novo NPC")}
+  ${b("addTokens", "cr-ic cr-ic-user-square", "Tokens selecionados")}
+  ${b("editHouses", "cr-ic cr-ic-castle", "Casas")}
+  ${b("editParty", "cr-ic cr-ic-users", "Grupo e título")}
+  ${b("relayout", "cr-ic cr-ic-wand", "Reorganizar")}
+  ${b("playerView", this.ui.playerView ? "cr-ic cr-ic-eye" : "cr-ic cr-ic-eye-line", "Ver como jogador", this.ui.playerView ? " is-on" : "")}
+  ${b("showAll", "cr-ic cr-ic-radio-tower", "Mostrar a todos")}
+  ${b("reset", "cr-ic cr-ic-rotate-ccw", "Restaurar padrão")}
 </nav>`;
   }
 
@@ -649,15 +642,15 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
   <span class="cr-chip-ico">${emblemSVG(s.house.emblem)}</span>${escapeHTML(s.house.name)}<small>${known}/${inHouse.length}</small>${rep}</button>`;
     }).join("");
     const hint = ctx.gm && !ctx.asPlayer
-      ? "Roda: zoom · Arrastar: mover · Duplo clique: centralizar · Botão direito no NPC: menu · Arraste atores para o chart"
-      : "Roda: zoom · Arrastar: mover · Duplo clique: centralizar · Clique num retrato para ver e anotar";
+      ? "Roda do mouse aproxima, arrastar move e duplo clique centraliza. Botão direito num NPC abre o menu."
+      : "Roda do mouse aproxima e arrastar move. Clique num retrato para ver e anotar.";
     return `<footer class="cr-legend"><div class="cr-chips">${chips}</div><div class="cr-hint">${hint}</div></footer>`;
   }
 
   #linkBanner(ctx) {
     if ( !this.ui.linkFrom ) return "";
     const from = ctx.byId.get(this.ui.linkFrom);
-    return `<div class="cr-linkbar"><i class="fa-solid fa-link"></i> Clique no NPC que vai se ligar a <b>${escapeHTML(from?.name ?? "?")}</b>
+    return `<div class="cr-linkbar"><i class="cr-ic cr-ic-link"></i> Clique no NPC que vai se ligar a <b>${escapeHTML(from?.name ?? "?")}</b>
   <button type="button" class="cr-btn" data-action="cancelLink">Cancelar (Esc)</button></div>`;
   }
 
@@ -669,11 +662,9 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
       this.ui.banner = null;
       return "";
     }
-    const names = b.names.length > 2 ? `${b.names.slice(0, 2).join(" · ")} e mais ${b.names.length - 2}` : b.names.join(" · ");
+    const names = b.names.length > 2 ? `${b.names.slice(0, 2).join(", ")} e mais ${b.names.length - 2}` : b.names.join(" e ");
     return `<div class="cr-reveal" style="animation-delay:${-elapsed}ms"><span>${b.names.length > 1 ? "Novos contatos" : "Novo contato"}</span><b>${escapeHTML(names)}</b></div>`;
   }
-
-  /* ---------------- side panel ---------------- */
 
   #panel(ctx) {
     const sel = this.ui.selected;
@@ -690,17 +681,17 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
       ? `<ol class="cr-note-list">${notes.map(note => {
         const can = note.uid === me || game.user.isGM;
         const tools = can ? `<span class="cr-note-tools">
-          <button type="button" class="cr-mini" data-action="editNote" data-node="${nodeId}" data-note="${note.id}" data-tooltip="Editar"><i class="fa-solid fa-pen"></i></button>
-          <button type="button" class="cr-mini" data-action="delNote" data-node="${nodeId}" data-note="${note.id}" data-tooltip="Apagar"><i class="fa-solid fa-trash"></i></button></span>` : "";
-        return `<li style="--c:${note.cor}"><div class="cr-note-head"><b>${escapeHTML(note.autor)}</b><time>${fmtTime(note.t)}${note.ed ? " · editada" : ""}</time>${tools}</div><p>${multiline(note.texto)}</p></li>`;
+          <button type="button" class="cr-mini" data-action="editNote" data-node="${nodeId}" data-note="${note.id}" data-tooltip="Editar"><i class="cr-ic cr-ic-pencil"></i></button>
+          <button type="button" class="cr-mini" data-action="delNote" data-node="${nodeId}" data-note="${note.id}" data-tooltip="Apagar"><i class="cr-ic cr-ic-trash"></i></button></span>` : "";
+        return `<li style="--c:${note.cor}"><div class="cr-note-head"><b>${escapeHTML(note.autor)}</b><time>${fmtTime(note.t)}${note.ed ? " (editada)" : ""}</time>${tools}</div><p>${multiline(note.texto)}</p></li>`;
       }).join("")}</ol>`
       : `<p class="cr-empty">Nenhuma anotação ainda.</p>`;
     const draft = this.ui.drafts[nodeId] ?? "";
     return `<section class="cr-sec cr-notes">
-  <h3><i class="fa-solid fa-feather"></i> Anotações do grupo</h3>
+  <h3><i class="cr-ic cr-ic-feather"></i> Anotações do grupo</h3>
   ${list}
-  <textarea class="cr-note-input" data-node="${nodeId}" rows="3" maxlength="1500" placeholder="Escreva o que o grupo descobriu…">${escapeHTML(draft)}</textarea>
-  <div class="cr-row-end"><button type="button" class="cr-btn cr-btn-gold" data-action="addNote" data-node="${nodeId}"><i class="fa-solid fa-plus"></i> Anotar</button></div>
+  <textarea class="cr-note-input" aria-label="Nova anotação" data-node="${nodeId}" rows="3" maxlength="1500" placeholder="Escreva o que o grupo descobriu…">${escapeHTML(draft)}</textarea>
+  <div class="cr-row-end"><button type="button" class="cr-btn cr-btn-gold" data-action="addNote" data-node="${nodeId}"><i class="cr-ic cr-ic-plus"></i> Anotar</button></div>
 </section>`;
   }
 
@@ -713,14 +704,14 @@ ${gmView ? '<p class="cr-hint-s">Shift + clique: 5 pontos. O motivo se escreve n
       ? `<ul class="cr-member-rows">${members.map(m => `<li>
           <span class="cr-mini-por">${m.img ? `<img src="${escapeHTML(m.img)}" alt="">` : escapeHTML(initials(m.name))}</span>
           <span>${escapeHTML(m.name)}${m.user ? ` <small>(${escapeHTML(m.user)})</small>` : ""}</span>
-          ${ctx.gm && !ctx.asPlayer && !m.auto ? `<button type="button" class="cr-mini" data-action="removeMember" data-member="${m.id}" data-tooltip="Tirar do centro"><i class="fa-solid fa-xmark"></i></button>` : ""}
+          ${ctx.gm && !ctx.asPlayer && !m.auto ? `<button type="button" class="cr-mini" data-action="removeMember" data-member="${m.id}" data-tooltip="Tirar do centro"><i class="cr-ic cr-ic-x"></i></button>` : ""}
         </li>`).join("")}</ul>`
       : `<p class="cr-empty">Ninguém no centro ainda.${ctx.gm ? " Ligue personagens aos jogadores ou arraste atores para o centro." : ""}</p>`;
     return `<div class="cr-p-head cr-p-party">
-  <div class="cr-p-icon"><i class="fa-solid fa-users"></i></div>
+  <div class="cr-p-icon"><i class="cr-ic cr-ic-users"></i></div>
   <div><h2>${escapeHTML(ctx.state.party.name)}</h2><div class="cr-p-sub">Centro do chart</div></div>
 </div>
-${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions"><button type="button" class="cr-btn" data-action="editParty"><i class="fa-solid fa-pen"></i> Grupo e título</button></div>` : ""}
+${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions"><button type="button" class="cr-btn" data-action="editParty"><i class="cr-ic cr-ic-pencil"></i> Grupo e título</button></div>` : ""}
 <section class="cr-sec"><h3>Membros</h3>${memberList}${members.some(m => m.auto) ? `<p class="cr-hint-s">Personagens ligados aos jogadores.</p>` : ""}</section>
 <section class="cr-sec cr-stats">
   <div><b>${known}</b><span>conhecidos</span></div>
@@ -736,7 +727,7 @@ ${this.#notes(PARTY_ID, ctx.state.party.notes, ctx)}`;
     const members = ctx.npcs.filter(n => n.house === h.id).sort((a, b) => a.order - b.order);
     const rows = members.map(n => {
       const shadow = ctx.asPlayer && n.state === "unknown";
-      return `<li data-action="select" data-id="${n.id}" class="cr-click is-${n.state}${shadow ? " is-shadow" : ""}">
+      return `<li role="button" tabindex="0" data-action="select" data-id="${n.id}" class="cr-click is-${n.state}${shadow ? " is-shadow" : ""}">
   <span class="cr-mini-por" style="--house:${h.color}">${this.#portrait(n, { shadow, generic: ctx.generic })}</span>
   <span>${escapeHTML(shadow ? "???" : n.name)}${!shadow && n.title ? `<small>${escapeHTML(n.title)}</small>` : ""}</span>
   ${!ctx.asPlayer && n.state !== "known" ? `<i class="${STATES[n.state].icon} cr-dim-ico" data-tooltip="${STATES[n.state].label}"></i>` : ""}
@@ -746,10 +737,10 @@ ${this.#notes(PARTY_ID, ctx.state.party.notes, ctx)}`;
   <div class="cr-p-emblem">${emblemSVG(h.emblem)}</div>
   <div><h2>${escapeHTML(h.name)}</h2>${h.tagline ? `<div class="cr-p-sub">${escapeHTML(h.tagline)}</div>` : ""}</div>
 </div>
-${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions"><button type="button" class="cr-btn" data-action="editHouses"><i class="fa-solid fa-pen"></i> Editar casas</button></div>` : ""}
+${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions"><button type="button" class="cr-btn" data-action="editHouses"><i class="cr-ic cr-ic-pencil"></i> Editar casas</button></div>` : ""}
 ${this.#repSection(ctx, h)}
 ${h.desc ? `<section class="cr-sec"><p>${multiline(h.desc)}</p></section>` : ""}
-${!ctx.asPlayer && h.gmNote ? `<section class="cr-sec cr-secret"><h3><i class="fa-solid fa-user-secret"></i> Nota do mestre</h3><p>${multiline(h.gmNote)}</p></section>` : ""}
+${!ctx.asPlayer && h.gmNote ? `<section class="cr-sec cr-secret"><h3><i class="cr-ic cr-ic-hat-glasses"></i> Nota do mestre</h3><p>${multiline(h.gmNote)}</p></section>` : ""}
 <section class="cr-sec"><h3>Membros (${members.length})</h3>${rows ? `<ul class="cr-npc-rows">${rows}</ul>` : `<p class="cr-empty">Ninguém por aqui.</p>`}</section>`;
   }
 
@@ -758,15 +749,14 @@ ${!ctx.asPlayer && h.gmNote ? `<section class="cr-sec cr-secret"><h3><i class="f
     if ( !other ) return "";
     const k = KINDS[l.kind] ?? KINDS.conhecido;
     const shadow = ctx.asPlayer && other.state === "unknown";
-    const arrow = l.dir === "both" ? "⇄" : (l.dir === "ab" && l.a === from) || (l.dir === "ba" && l.b === from) ? "→"
-      : l.dir === "none" ? "—" : "←";
+    const arrow = arrowHTML(["both", "none"].includes(l.dir) ? l.dir : (l.dir === "ab") === (l.a === from) ? "out" : "in");
     const gmTools = ctx.gm && !ctx.asPlayer ? `<span class="cr-link-tools">
-  <button type="button" class="cr-mini" data-action="toggleLink" data-link="${l.id}" data-tooltip="${l.hidden ? "Mostrar aos jogadores" : "Ocultar dos jogadores"}"><i class="fa-solid ${l.hidden ? "fa-eye-slash" : "fa-eye"}"></i></button>
-  <button type="button" class="cr-mini" data-action="editLink" data-link="${l.id}" data-tooltip="Editar"><i class="fa-solid fa-pen"></i></button>
-  <button type="button" class="cr-mini" data-action="removeLink" data-link="${l.id}" data-tooltip="Apagar"><i class="fa-solid fa-trash"></i></button></span>` : "";
+  <button type="button" class="cr-mini" data-action="toggleLink" data-link="${l.id}" data-tooltip="${l.hidden ? "Mostrar aos jogadores" : "Ocultar dos jogadores"}"><i class="cr-ic ${l.hidden ? "cr-ic-eye-off" : "cr-ic-eye"}"></i></button>
+  <button type="button" class="cr-mini" data-action="editLink" data-link="${l.id}" data-tooltip="Editar"><i class="cr-ic cr-ic-pencil"></i></button>
+  <button type="button" class="cr-mini" data-action="removeLink" data-link="${l.id}" data-tooltip="Apagar"><i class="cr-ic cr-ic-trash"></i></button></span>` : "";
     return `<li class="${l.hidden ? "is-hidden" : ""}" style="--k:${k.color}">
   <i class="${k.icon} cr-k"></i>
-  <span class="cr-click" data-action="select" data-id="${other.id}"><small>${escapeHTML(l.label || k.label)} ${arrow}</small> ${escapeHTML(shadow ? "???" : other.name)}</span>
+  <span class="cr-click" role="button" tabindex="0" data-action="select" data-id="${other.id}"><small>${escapeHTML(l.label || k.label)} ${arrow}</small> ${escapeHTML(shadow ? "???" : other.name)}</span>
   ${gmTools}
 </li>`;
   }
@@ -781,24 +771,24 @@ ${!ctx.asPlayer && h.gmNote ? `<section class="cr-sec cr-secret"><h3><i class="f
     const canOpenActor = actor && (game.user.isGM || actor.testUserPermission?.(game.user, "OBSERVER"));
     const seg = gmView ? `<div class="cr-seg">${STATE_KEYS.map(s => `<button type="button" class="${n.state === s ? "is-on" : ""}" data-action="setState" data-id="${n.id}" data-state="${s}" data-tooltip="${STATES[s].hint}"><i class="${STATES[s].icon}"></i> ${STATES[s].label}</button>`).join("")}</div>` : "";
     const actions = gmView ? `<div class="cr-actions">
-  <button type="button" class="cr-btn" data-action="editNpc" data-id="${n.id}"><i class="fa-solid fa-pen"></i> Editar</button>
-  <button type="button" class="cr-btn" data-action="linkStart" data-id="${n.id}"><i class="fa-solid fa-link"></i> Ligar</button>
-  <button type="button" class="cr-btn" data-action="showAll" data-id="${n.id}"><i class="fa-solid fa-tower-broadcast"></i> Mostrar</button>
-  ${n.pos ? `<button type="button" class="cr-btn" data-action="unpin" data-id="${n.id}" data-tooltip="Voltar à posição automática"><i class="fa-solid fa-thumbtack-slash"></i></button>` : ""}
-  ${canOpenActor ? `<button type="button" class="cr-btn" data-action="openActor" data-id="${n.id}" data-tooltip="Abrir a ficha"><i class="fa-solid fa-id-card"></i></button>` : ""}
-  <button type="button" class="cr-btn cr-btn-danger" data-action="removeNpc" data-id="${n.id}" data-tooltip="Remover do chart"><i class="fa-solid fa-trash"></i></button>
-</div>` : (canOpenActor && !shadow ? `<div class="cr-actions"><button type="button" class="cr-btn" data-action="openActor" data-id="${n.id}"><i class="fa-solid fa-id-card"></i> Ficha</button></div>` : "");
+  <button type="button" class="cr-btn" data-action="editNpc" data-id="${n.id}"><i class="cr-ic cr-ic-pencil"></i> Editar</button>
+  <button type="button" class="cr-btn" data-action="linkStart" data-id="${n.id}"><i class="cr-ic cr-ic-link"></i> Ligar</button>
+  <button type="button" class="cr-btn" data-action="showAll" data-id="${n.id}"><i class="cr-ic cr-ic-radio-tower"></i> Mostrar</button>
+  ${n.pos ? `<button type="button" class="cr-btn" data-action="unpin" data-id="${n.id}" data-tooltip="Voltar à posição automática"><i class="cr-ic cr-ic-pin-off"></i></button>` : ""}
+  ${canOpenActor ? `<button type="button" class="cr-btn" data-action="openActor" data-id="${n.id}" data-tooltip="Abrir a ficha"><i class="cr-ic cr-ic-id-badge"></i></button>` : ""}
+  <button type="button" class="cr-btn cr-btn-danger" data-action="removeNpc" data-id="${n.id}" data-tooltip="Remover do chart"><i class="cr-ic cr-ic-trash"></i></button>
+</div>` : (canOpenActor && !shadow ? `<div class="cr-actions"><button type="button" class="cr-btn" data-action="openActor" data-id="${n.id}"><i class="cr-ic cr-ic-id-badge"></i> Ficha</button></div>` : "");
     let rel = "";
     if ( k && (n.state === "known" || gmView) ) {
       rel = `<div class="cr-p-rel" style="--k:${k.color}"><i class="${k.icon}"></i><span>${escapeHTML(n.rel.label || k.label)}</span><small>com ${escapeHTML(ctx.state.party.name)}</small>
   ${gmView && n.state !== "known" ? `<em>aparece quando conhecido</em>` : ""}</div>`;
     }
     const pista = n.pista && (shadow || gmView)
-      ? `<section class="cr-sec cr-pista"><h3><i class="fa-solid fa-magnifying-glass"></i> ${gmView ? "Pista (enquanto desconhecido)" : "O que se sabe"}</h3><p>${multiline(n.pista)}</p></section>` : "";
+      ? `<section class="cr-sec cr-pista"><h3><i class="cr-ic cr-ic-search"></i> ${gmView ? "Pista (enquanto desconhecido)" : "O que se sabe"}</h3><p>${multiline(n.pista)}</p></section>` : "";
     const desc = !shadow && n.desc ? `<section class="cr-sec"><h3>Descrição</h3><p>${multiline(n.desc)}</p></section>` : "";
     const linkList = links.length
-      ? `<section class="cr-sec"><h3><i class="fa-solid fa-diagram-project"></i> Ligações</h3><ul class="cr-link-rows">${links.map(l => this.#linkLine(ctx, l, n.id)).join("")}</ul></section>` : "";
-    const secret = gmView && n.gmNotes ? `<section class="cr-sec cr-secret"><h3><i class="fa-solid fa-user-secret"></i> Notas do mestre</h3><p>${multiline(n.gmNotes)}</p></section>` : "";
+      ? `<section class="cr-sec"><h3><i class="cr-ic cr-ic-network"></i> Ligações</h3><ul class="cr-link-rows">${links.map(l => this.#linkLine(ctx, l, n.id)).join("")}</ul></section>` : "";
+    const secret = gmView && n.gmNotes ? `<section class="cr-sec cr-secret"><h3><i class="cr-ic cr-ic-hat-glasses"></i> Notas do mestre</h3><p>${multiline(n.gmNotes)}</p></section>` : "";
     return `<div class="cr-p-head" style="--house:${h?.color ?? "#888"}">
   <div class="cr-p-portrait cr-por-like${shadow ? " is-shadow" : ""}">${this.#portrait(n, { shadow, generic: ctx.generic })}</div>
   <div>
@@ -818,28 +808,37 @@ ${secret}`;
     const b = ctx.byId.get(l.b);
     const k = KINDS[l.kind] ?? KINDS.conhecido;
     const nm = n => escapeHTML(ctx.asPlayer && n?.state === "unknown" ? "???" : n?.name ?? "?");
-    const arrow = { none: "—", ab: "→", ba: "←", both: "⇄" }[l.dir];
+    const arrow = arrowHTML({ none: "none", ab: "out", ba: "in", both: "both" }[l.dir]);
     return `<div class="cr-p-head" style="--house:${k.color}">
   <div class="cr-p-icon" style="color:${k.color}"><i class="${k.icon}"></i></div>
-  <div><h2>${escapeHTML(l.label || k.label)}</h2><div class="cr-p-sub">${k.label}${l.hidden ? " · oculta" : ""}</div></div>
+  <div><h2>${escapeHTML(l.label || k.label)}</h2><div class="cr-p-sub">${k.label}${l.hidden ? " (oculta)" : ""}</div></div>
 </div>
 <section class="cr-sec cr-link-pair">
-  <span class="cr-click" data-action="select" data-id="${l.a}">${nm(a)}</span><b style="color:${k.color}">${arrow}</b><span class="cr-click" data-action="select" data-id="${l.b}">${nm(b)}</span>
+  <span class="cr-click" role="button" tabindex="0" data-action="select" data-id="${l.a}">${nm(a)}</span><b style="color:${k.color}">${arrow}</b><span class="cr-click" role="button" tabindex="0" data-action="select" data-id="${l.b}">${nm(b)}</span>
 </section>
 ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
-  <button type="button" class="cr-btn" data-action="editLink" data-link="${l.id}"><i class="fa-solid fa-pen"></i> Editar</button>
-  <button type="button" class="cr-btn" data-action="toggleLink" data-link="${l.id}"><i class="fa-solid ${l.hidden ? "fa-eye" : "fa-eye-slash"}"></i> ${l.hidden ? "Mostrar" : "Ocultar"}</button>
-  <button type="button" class="cr-btn cr-btn-danger" data-action="removeLink" data-link="${l.id}"><i class="fa-solid fa-trash"></i></button>
+  <button type="button" class="cr-btn" data-action="editLink" data-link="${l.id}"><i class="cr-ic cr-ic-pencil"></i> Editar</button>
+  <button type="button" class="cr-btn" data-action="toggleLink" data-link="${l.id}"><i class="cr-ic ${l.hidden ? "cr-ic-eye" : "cr-ic-eye-off"}"></i> ${l.hidden ? "Mostrar" : "Ocultar"}</button>
+  <button type="button" class="cr-btn cr-btn-danger" data-action="removeLink" data-link="${l.id}"><i class="cr-ic cr-ic-trash"></i></button>
 </div>` : ""}`;
   }
-
-  /* -------------------------------------------- */
-  /*  After drawing                               */
-  /* -------------------------------------------- */
 
   async _onFirstRender(context, options) {
     await super._onFirstRender(context, options);
     const el = this.element;
+    el.addEventListener("pointerdown", () => {
+      this.pressed = true;
+      const free = () => {
+        window.removeEventListener("pointerup", free, true);
+        window.removeEventListener("pointercancel", free, true);
+        setTimeout(() => {
+          this.pressed = false;
+          this.#release();
+        }, 0);
+      };
+      window.addEventListener("pointerup", free, true);
+      window.addEventListener("pointercancel", free, true);
+    }, true);
     el.addEventListener("pointerdown", e => this.#onPointerDown(e));
     el.addEventListener("wheel", e => this.#onWheel(e), { passive: false });
     el.addEventListener("dblclick", e => this.#onDoubleClick(e));
@@ -862,7 +861,13 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
       }
     });
     el.addEventListener("keydown", e => {
-      if ( e.key === "Escape" && this.ui.linkFrom ) {
+      const spot = e.target.matches?.(".cr-node, .cr-party, .cr-house-title, .cr-click") ? e.target : null;
+      if ( spot && (e.key === "Enter" || e.key === " ") ) {
+        e.preventDefault();
+        e.stopPropagation();
+        if ( spot.classList.contains("cr-click") ) spot.click();
+        else this.#onStageClick(spot.dataset.node, null, spot.classList.contains("cr-house-title") ? spot : null);
+      } else if ( e.key === "Escape" && this.ui.linkFrom ) {
         e.stopPropagation();
         this.ui.linkFrom = null;
         this.render();
@@ -875,7 +880,6 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
         this.#submitNote(e.target.dataset.node).catch(err => reportError(err, "anotar"));
       }
     });
-    /* portraits: try .webp/.png/.jpg/.jpeg in turn, then fall back to the initials */
     el.addEventListener("error", e => {
       const img = e.target;
       if ( img?.tagName !== "IMG" || !img.dataset.orig ) return;
@@ -892,7 +896,6 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
       const img = e.target;
       if ( img?.tagName === "IMG" && img.dataset.orig ) imageMemo.set(img.dataset.orig, img.getAttribute("src"));
     }, true);
-    /* close the right-click menu after a choice */
     el.addEventListener("click", e => {
       if ( e.target.closest?.(".cr-menu [data-action]") ) setTimeout(() => this.#closeMenu(), 0);
     });
@@ -912,10 +915,6 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
     }
     this.#applySearch();
   }
-
-  /* -------------------------------------------- */
-  /*  View: pan and zoom                          */
-  /* -------------------------------------------- */
 
   get #stage() {
     return this.element?.querySelector(".cr-stage") ?? null;
@@ -965,7 +964,6 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
     const availW = Math.max(200, W - panel - gmBar - 40);
     const availH = Math.max(200, H - TOP - BOTTOM - 20);
     const fitS = clamp(Math.min(availW / (maxX - minX), availH / (maxY - minY)), 0.18, 1.1);
-    /* the first view stays readable: never smaller than 0.5, centred on the party when it does not fit */
     const s = initial ? Math.max(fitS, 0.5) : fitS;
     const cx = s > fitS ? 0 : (minX + maxX) / 2;
     const cy = s > fitS ? 0 : (minY + maxY) / 2;
@@ -1044,7 +1042,6 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
     try {
       stage.setPointerCapture(event.pointerId);
     } catch {
-      /* the pointer is gone */
     }
     const move = e => {
       const dx = e.clientX - start.x;
@@ -1061,17 +1058,29 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
         this.#applyView();
       }
     };
-    const up = () => {
+    const up = e => {
       stage.removeEventListener("pointermove", move);
       stage.removeEventListener("pointerup", up);
       stage.removeEventListener("pointercancel", up);
       stage.classList.remove("is-panning");
       nodeEl?.classList.remove("is-dragging");
+      if ( e.type === "pointercancel" ) {
+        if ( moved && canDrag ) this.render();
+        return;
+      }
       if ( !moved ) {
         this.#onStageClick(nodeId, badge, title);
         return;
       }
-      if ( canDrag ) this.#savePosition(nodeId).catch(err => reportError(err, "mover"));
+      if ( !canDrag ) return;
+      this.moving = true;
+      this.#savePosition(nodeId).catch(err => {
+        this.stale = true;
+        reportError(err, "mover");
+      }).finally(() => {
+        this.moving = false;
+        this.#release();
+      });
     };
     stage.addEventListener("pointermove", move);
     stage.addEventListener("pointerup", up);
@@ -1103,7 +1112,6 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
     this.render();
   }
 
-  /** Move a node on screen (while dragging) and redraw its lines and badges. */
   #moveNode(id, p, nodeEl) {
     this.geo.pos.set(id, p);
     nodeEl.style.left = `${p.x}px`;
@@ -1140,10 +1148,6 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
     for ( const node of root.querySelectorAll(".cr-node") ) node.classList.toggle("is-match", !!q && node.dataset.search.includes(q));
   }
 
-  /* -------------------------------------------- */
-  /*  Right-click menu (GM)                       */
-  /* -------------------------------------------- */
-
   #closeMenu() {
     this.element?.querySelector(".cr-menu")?.remove();
   }
@@ -1164,22 +1168,18 @@ ${ctx.gm && !ctx.asPlayer ? `<div class="cr-actions">
     menu.innerHTML = `<div class="cr-menu-title">${escapeHTML(n.name)}</div>
 ${STATE_KEYS.map(s => item("setState", STATES[s].icon, STATES[s].label, `data-state="${s}"`, n.state === s)).join("")}
 <hr>
-${item("editNpc", "fa-solid fa-pen", "Editar")}
-${item("linkStart", "fa-solid fa-link", "Ligar a outro NPC…")}
-${item("showAll", "fa-solid fa-tower-broadcast", "Mostrar a todos aqui")}
-${n.pos ? item("unpin", "fa-solid fa-thumbtack-slash", "Posição automática") : ""}
+${item("editNpc", "cr-ic cr-ic-pencil", "Editar")}
+${item("linkStart", "cr-ic cr-ic-link", "Ligar a outro NPC…")}
+${item("showAll", "cr-ic cr-ic-radio-tower", "Mostrar a todos aqui")}
+${n.pos ? item("unpin", "cr-ic cr-ic-pin-off", "Posição automática") : ""}
 <hr>
-${item("removeNpc", "fa-solid fa-trash", "Remover", 'class="cr-danger"')}`;
+${item("removeNpc", "cr-ic cr-ic-trash", "Remover", 'class="cr-danger"')}`;
     root.append(menu);
     const x = clamp(event.clientX - rect.left, 4, rect.width - 220);
     const y = clamp(event.clientY - rect.top, 4, rect.height - menu.offsetHeight - 4);
     menu.style.left = `${x}px`;
     menu.style.top = `${y}px`;
   }
-
-  /* -------------------------------------------- */
-  /*  Dropping actors (GM)                        */
-  /* -------------------------------------------- */
 
   async #onDrop(event) {
     const doc = await droppedDocument(event);
@@ -1231,10 +1231,6 @@ ${item("removeNpc", "fa-solid fa-trash", "Remover", 'class="cr-danger"')}`;
     ui.notifications.info(`${MODULE_TITLE}: ${doc.name} entrou em ${sector?.house.name ?? "Independentes"} (oculto para os jogadores).`);
   }
 
-  /* -------------------------------------------- */
-  /*  Notes                                       */
-  /* -------------------------------------------- */
-
   async #submitNote(node) {
     const input = this.element.querySelector(`.cr-note-input[data-node="${CSS.escape(node)}"]`);
     const value = (input?.value ?? this.ui.drafts[node] ?? "").trim();
@@ -1242,21 +1238,21 @@ ${item("removeNpc", "fa-solid fa-trash", "Remover", 'class="cr-danger"')}`;
       ui.notifications.warn(`${MODULE_TITLE}: escreva a anotação primeiro.`);
       return;
     }
+    if ( this.sending.has(node) ) return;
+    this.sending.add(node);
     if ( input ) input.disabled = true;
     try {
       const ok = await requestNote({ op: "add", node, text: value });
       if ( ok ) {
-        delete this.ui.drafts[node];
-        if ( input ) input.value = "";
+        const live = this.element?.querySelector(`.cr-note-input[data-node="${CSS.escape(node)}"]`);
+        for ( const box of new Set([input, live]) ) if ( box && box.value.trim() === value ) box.value = "";
+        if ( (this.ui.drafts[node] ?? "").trim() === value ) delete this.ui.drafts[node];
       }
     } finally {
+      this.sending.delete(node);
       if ( input ) input.disabled = false;
     }
   }
-
-  /* -------------------------------------------- */
-  /*  Actions                                     */
-  /* -------------------------------------------- */
 
   static #gm() {
     if ( !game.user.isGM ) throw new Error("Só o mestre faz isso.");
@@ -1388,7 +1384,9 @@ ${item("removeNpc", "fa-solid fa-trash", "Remover", 'class="cr-danger"')}`;
     if ( !ok ) return;
     this.ui.selected = PARTY_ID;
     this.view.fitted = false;
-    await saveState(defaultState());
+    await mutate(s => {
+      Object.assign(s, defaultState());
+    });
   }
 
   static async #onLinkStart(event, target) {
@@ -1470,8 +1468,9 @@ ${item("removeNpc", "fa-solid fa-trash", "Remover", 'class="cr-danger"')}`;
       return h ? changeRep(h, { delta: step, motivo }) : 0;
     });
     if ( moved ) {
-      delete this.ui.drafts[key];
-      if ( input ) input.value = "";
+      if ( (this.ui.drafts[key] ?? "").trim() === motivo ) delete this.ui.drafts[key];
+      const live = this.element?.querySelector(`.cr-rep-reason[data-house="${CSS.escape(houseId)}"]`);
+      for ( const box of new Set([input, live]) ) if ( box && box.value.trim() === motivo ) box.value = "";
     }
   }
 

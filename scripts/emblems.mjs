@@ -1,7 +1,3 @@
-/**
- * Chart de Relação: vector emblems of the houses (64×64, drawn here, no image files).
- * The shape uses currentColor; details are a dark overlay, so an emblem reads on any colour.
- */
 const DARK = "rgba(0,0,0,.5)";
 
 function star(cx, cy, points, rOut, rIn, rot = -90) {
@@ -91,7 +87,6 @@ const SHAPES = {
 export const EMBLEM_KEYS = Object.keys(SHAPES);
 export const EMBLEMS = Object.fromEntries(EMBLEM_KEYS.map(k => [k, SHAPES[k].label]));
 
-/** Inline SVG of an emblem (falls back to the star). */
 export function emblemSVG(key, cls = "") {
   const shape = SHAPES[key] ?? SHAPES.estrela;
   return `<svg class="cr-emblem-svg ${cls}" viewBox="0 0 64 64" fill="currentColor" aria-hidden="true">${shape.svg}</svg>`;

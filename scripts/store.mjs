@@ -1,20 +1,11 @@
-/**
- * Chart de Relação: storage. One world setting `dados` holds the whole chart:
- *   { v, title, houses: [house], npcs: [npc], links: [link], party: { name, members, notes } }
- * Only the GM writes it. A player's note goes to the active GM through a query (CONFIG.queries).
- * An empty setting means "the chart as it comes", so players see it before the GM saves anything.
- * World settings reach every client: someone digging in the browser console could read hidden NPCs.
- * The window never shows them to players.
- */
 import {
   DIRS, KIND_KEYS, MODULE_ID, MODULE_TITLE, NEUTRAL_ID, PARTY_ID, QUERY_NOTE, REP_MAX, REP_MIN, SOCKET, STATE_KEYS, clamp, hexColor
 } from "./constants.mjs";
 import { ADDED_IN_V2, DEFAULT_HOUSES, DEFAULT_LINKS, DEFAULT_NPCS, DEFAULT_TITLE } from "./data.mjs";
+import { EMBLEM_KEYS } from "./emblems.mjs";
 
-/** Version of the stored chart. 2 (module 1.1.0): reputation, imgX and the 11 NPCs added later. */
 export const DATA_VERSION = 2;
 const REP_LOG_MAX = 40;
-import { EMBLEM_KEYS } from "./emblems.mjs";
 
 export function registerSettings() {
   game.settings.register(MODULE_ID, "dados", { scope: "world", config: false, type: Object, default: {} });
@@ -43,10 +34,6 @@ export const setting = (key, fallback) => {
     return fallback;
   }
 };
-
-/* -------------------------------------------- */
-/*  Normalization                               */
-/* -------------------------------------------- */
 
 const text = (v, max = 2000) => String(v ?? "").replace(/\r\n?/g, "\n").trim().slice(0, max);
 const bool = v => v === true || v === "true" || v === "on" || v === 1;
@@ -90,17 +77,11 @@ export function normalizeHouse(raw = {}) {
     desc: text(raw.desc, 3000),
     gmNote: text(raw.gmNote, 3000),
     rep: repValue(raw.rep),
-    /* the reputation shows for every house but Independentes, unless the GM says otherwise */
     repOn: raw.repOn === undefined || raw.repOn === null ? houseId !== NEUTRAL_ID : bool(raw.repOn),
     repLog: (Array.isArray(raw.repLog) ? raw.repLog : []).map(normalizeRepEntry).filter(e => e.d).slice(-REP_LOG_MAX)
   };
 }
 
-/**
- * Change the party's reputation with a house (GM, inside mutate): by `delta` or to `set`.
- * Quick clicks without a reason, within a minute, join the last entry of the history.
- * Returns how much it really moved.
- */
 export function changeRep(house, { delta = 0, set = null, motivo = "" } = {}) {
   const before = house.rep;
   const after = repValue(set === null ? before + Math.round(Number(delta) || 0) : set);
@@ -204,14 +185,6 @@ export function defaultState() {
   });
 }
 
-/* -------------------------------------------- */
-/*  Read and write                              */
-/* -------------------------------------------- */
-
-/**
- * A chart saved by 1.0.0 gets the NPCs (and their links) added in 1.1.0, as Ocultos so the players
- * do not see eleven new shadows at once. Houses get the reputation in normalizeHouse.
- */
 function migrate(raw) {
   if ( (Number(raw.v) || 0) >= DATA_VERSION ) return raw;
   const data = foundry.utils.deepClone(raw);
@@ -234,7 +207,6 @@ function migrate(raw) {
   return data;
 }
 
-/** True when the stored chart comes from an older version (the GM saves it again on ready). */
 export function needsMigration() {
   const raw = setting("dados", {});
   return !!raw && typeof raw === "object" && !!raw.v && Number(raw.v) < DATA_VERSION;
@@ -253,10 +225,8 @@ export async function saveState(state) {
   return clean;
 }
 
-/** Changes wait for the one before, so two quick clicks (or two notes) never read the same old chart. */
 let queue = Promise.resolve();
 
-/** Change the chart with `fn(state)` (GM) and save. Returns what `fn` returned. */
 export function mutate(fn) {
   const run = queue.then(async () => {
     const state = getState();
@@ -270,7 +240,6 @@ export function mutate(fn) {
 
 export const nextOrder = state => state.npcs.reduce((m, n) => Math.max(m, n.order), -1) + 1;
 
-/** A document from its uuid, without waiting (null when it is not loaded). */
 export function docSync(uuid) {
   if ( !uuid ) return null;
   try {
@@ -280,7 +249,6 @@ export function docSync(uuid) {
   }
 }
 
-/** The party members to show: the ones the GM chose or, with none chosen, the players' characters. */
 export function partyMembers(state) {
   if ( state.party.members.length ) {
     return state.party.members.map(m => {
@@ -293,11 +261,6 @@ export function partyMembers(state) {
   }));
 }
 
-/* -------------------------------------------- */
-/*  Notes (everybody, written by the GM)        */
-/* -------------------------------------------- */
-
-/** Runs on a GM client: add, edit or delete a note of a node (an NPC or the party). */
 export async function applyNote({ op, node, noteId, text: value, userId } = {}) {
   if ( !game.user.isGM ) throw new Error("Só o mestre grava anotações.");
   const user = game.users.get(userId);
@@ -328,7 +291,6 @@ export async function applyNote({ op, node, noteId, text: value, userId } = {}) 
   });
 }
 
-/** Query handler (registered on every client, obeyed only on a GM). */
 export async function noteQuery(data) {
   try {
     await applyNote(data);
@@ -338,7 +300,6 @@ export async function noteQuery(data) {
   }
 }
 
-/** Ask for a note change. Players go through the active GM. Returns true when it was saved. */
 export async function requestNote(data) {
   const payload = { ...data, userId: game.user.id };
   if ( game.user.isGM ) {
@@ -350,7 +311,6 @@ export async function requestNote(data) {
     ui.notifications.warn(`${MODULE_TITLE}: nenhum mestre conectado. A anotação só é gravada com o mestre online.`);
     return false;
   }
-  /* queries need v13 (User#query); without them the note goes by socket, with no answer */
   if ( typeof gm.query !== "function" || !CONFIG.queries?.[QUERY_NOTE] ) {
     game.socket.emit(SOCKET, { type: "note", payload, from: game.user.id });
     return true;

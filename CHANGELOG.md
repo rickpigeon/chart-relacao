@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.0
+
+- Os editores de NPC, casas, grupo e ligação gravam só os campos que você mudou. Antes, salvar uma janela aberta há algum tempo desfazia o que outra pessoa tinha alterado. A janela só fecha quando a gravação dá certo.
+- O chart não se redesenha mais no meio de um arrasto ou de um clique.
+- Clicar duas vezes em *Anotar* não cria mais duas anotações, e o texto que você começou a escrever durante a gravação não some.
+- Dá para usar o chart pelo teclado: Tab passa pelos retratos, pelas casas e pelas ligações; Enter ou Espaço abre os detalhes.
+- *Ver tudo* e *Tela cheia* têm ícones diferentes.
+- Os avisos e as animações respeitam "reduzir movimento" do sistema.
+- Ícones novos, brilhos retirados, textos pequenos maiores e com mais contraste, foco visível no teclado.
+
 ## 1.1.0
 
 - **Reputação das casas.** O grupo tem uma reputação com cada casa, de −10 a +10, em sete níveis:
@@ -14,7 +24,7 @@
 - **11 NPCs novos:** 4 nos Falcões Vermelhos, 4 nos Leões Azuis e 3 nos Cervos Dourados, com 11
   ligações novas (ocultas).
 - **Enquadramento do retrato:** além da altura e do zoom, agora há o ajuste para os lados. Os NPCs
-  novos já vêm enquadrados para as artes escolhidas.
+  novos já vêm com um enquadramento.
 - **Posições automáticas:** cada anel recebe NPCs conforme o espaço que tem, e o meio dos anéis de
   fora fica livre para o nome da casa. O ícone da linha até o grupo fica logo depois do nome do NPC.
 - Duas mudanças seguidas (cliques rápidos, anotações chegando juntas) não se perdem mais.
